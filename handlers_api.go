@@ -331,6 +331,18 @@ func (s *AppServer) deleteNoteHandler(c *gin.Context) {
 	respondSuccess(c, result, "删除笔记成功")
 }
 
+// probeNoteManagerHandler 诊断笔记管理页结构，返回卡片与删除按钮的真实 class
+func (s *AppServer) probeNoteManagerHandler(c *gin.Context) {
+	probe, err := s.xiaohongshuService.ProbeNoteManager(c.Request.Context())
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "PROBE_NOTE_MANAGER_FAILED",
+			"诊断笔记管理页失败", err.Error())
+		return
+	}
+
+	respondSuccess(c, probe, "诊断完成")
+}
+
 // healthHandler 健康检查
 func healthHandler(c *gin.Context) {
 	respondSuccess(c, map[string]any{

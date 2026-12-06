@@ -68,6 +68,7 @@ func setupRoutes(appServer *AppServer) *gin.Engine {
 		api.POST("/notifications/reply", appServer.replyNotificationHandler)
 		api.POST("/notifications/like", appServer.likeNotificationHandler)
 		api.POST("/notes/delete", appServer.deleteNoteHandler)
+	api.POST("/notes/probe", appServer.probeNoteManagerHandler)
 	}
 
 	return router

@@ -175,64 +175,122 @@ func waitNoteManagerReady(page *rod.Page) error {
 	return nil
 }
 
-func readNoteSummaries(page *rod.Page) ([]NoteSummary, error) {
-	// 找到所有删除按钮，每个按钮对应一条笔记
-	buttons, err := page.Elements(`span.control.data-del`)
-	if err != nil {
-		return nil, fmt.Errorf("查找笔记列表失败: %w", err)
+var noteCardSelectors = []string{
+	`div.note-item`,
+	`[class*="note-item"]`,
+	`div.note-card`,
+	`[class*="note-card"]`,
+	`[data-note-id]`,
+	`[data-noteid]`,
+}
+
+var noteDeleteSelectors = []string{
+	`span.control.data-del`,
+	`span.data-del`,
+	`[class*="data-del"]`,
+	`.control .del`,
+	`[class*="delete"]`,
+}
+
+// waitNoteListLoaded 笔记列表是异步渲染的，只等搜索框出现就开读会读到空列表
+func waitNoteListLoaded(page *rod.Page, timeout time.Duration) int {
+	deadline := time.Now().Add(timeout)
+	for {
+		cards, _ := page.Elements(strings.Join(noteCardSelectors, ","))
+		if len(cards) > 0 {
+			return len(cards)
+		}
+		if time.Now().After(deadline) {
+			return 0
+		}
+		time.Sleep(500 * time.Millisecond)
 	}
+}
 
-	if len(buttons) == 0 {
-		logrus.Warn("笔记列表为空")
-		return nil, nil
+func fillNoteSummary(note *NoteSummary, card *rod.Element) {
+	for _, attr := range []string{"data-note-id", "data-id", "data-noteid"} {
+		if val, err := card.Attribute(attr); err == nil && val != nil && *val != "" {
+			note.NoteID = *val
+			break
+		}
 	}
+	if note.NoteID == "" {
+		if impression, err := card.Attribute("data-impression"); err == nil && impression != nil {
+			note.NoteID = extractNoteIDFromImpression(*impression)
+		}
+	}
+	note.Title = elemText(card, ".title")
+	if note.Title == "" {
+		note.Title = elemText(card, "[class*='title']")
+	}
+	note.Status = elemText(card, ".permission_msg")
+	note.UpdatedAt = elemText(card, ".time")
+	if link, err := card.Element("a[href]"); err == nil && link != nil {
+		if href, err := link.Attribute("href"); err == nil && href != nil {
+			note.URL = *href
+		}
+	}
+}
 
-	notes := make([]NoteSummary, 0, len(buttons))
-	for idx, btn := range buttons {
-		note := NoteSummary{Index: idx + 1}
-
-		// 向上找到最近的笔记卡片容器
-		card, err := findNoteCard(btn)
-		if err != nil {
-			logrus.Warnf("第 %d 条笔记未找到卡片容器: %v", idx+1, err)
-			notes = append(notes, note)
+// findVisibleNoteCards 返回当前页面上真正能看到的笔记卡片
+func findVisibleNoteCards(page *rod.Page) []*rod.Element {
+	for _, sel := range noteCardSelectors {
+		cards, err := page.Elements(sel)
+		if err != nil || len(cards) == 0 {
 			continue
 		}
-
-		// 提取 note_id（优先从 data 属性读取）
-		for _, attr := range []string{"data-note-id", "data-id", "data-noteid"} {
-			if val, err := card.Attribute(attr); err == nil && val != nil && *val != "" {
-				note.NoteID = *val
-				break
+		out := make([]*rod.Element, 0, len(cards))
+		for _, c := range cards {
+			if v, err := c.Visible(); err == nil && v {
+				out = append(out, c)
 			}
 		}
-		// 若 data 属性中没有，尝试从 data-impression 中解析
-		if note.NoteID == "" {
-			if impression, err := card.Attribute("data-impression"); err == nil && impression != nil {
-				note.NoteID = extractNoteIDFromImpression(*impression)
-			}
+		if len(out) > 0 {
+			return out
 		}
+	}
+	return nil
+}
 
-		// 提取标题
-		note.Title = elemText(card, ".title")
+func readNoteSummaries(page *rod.Page) ([]NoteSummary, error) {
+	waitNoteListLoaded(page, 20*time.Second)
 
-		// 提取状态
-		note.Status = elemText(card, ".permission_msg")
-
-		// 提取更新时间
-		note.UpdatedAt = elemText(card, ".time")
-
-		// 提取链接
-		if link, err := card.Element("a[href]"); err == nil && link != nil {
-			if href, err := link.Attribute("href"); err == nil && href != nil {
-				note.URL = *href
-			}
+	cards := findVisibleNoteCards(page)
+	if len(cards) == 0 {
+		// 老页面结构：直接找删除按钮，每个按钮对应一条笔记
+		buttons := findDeleteButtons(page)
+		if len(buttons) == 0 {
+			logrus.Warn("笔记列表为空（卡片和删除按钮都没找到）")
+			return nil, nil
 		}
-
-		notes = append(notes, note)
+		notes := make([]NoteSummary, 0, len(buttons))
+		for idx, btn := range buttons {
+			note := NoteSummary{Index: idx + 1}
+			if card, err := findNoteCard(btn); err == nil && card != nil {
+				fillNoteSummary(&note, card)
+			}
+			notes = append(notes, note)
+		}
+		return notes, nil
 	}
 
+	notes := make([]NoteSummary, 0, len(cards))
+	for idx, card := range cards {
+		note := NoteSummary{Index: idx + 1}
+		fillNoteSummary(&note, card)
+		notes = append(notes, note)
+	}
 	return notes, nil
+}
+
+func findDeleteButtons(page *rod.Page) []*rod.Element {
+	for _, sel := range noteDeleteSelectors {
+		els, err := page.Elements(sel)
+		if err == nil && len(els) > 0 {
+			return els
+		}
+	}
+	return nil
 }
 
 // findNoteCard 从删除按钮向上查找最近的笔记卡片容器
@@ -330,20 +388,76 @@ func pickTargetNote(notes []NoteSummary, opts DeleteNoteOptions) (int, NoteSumma
 }
 
 func clickDeleteButton(page *rod.Page, targetIndex int) error {
-	buttons, err := page.Elements(`span.control.data-del`)
-	if err != nil {
-		return fmt.Errorf("查找删除按钮失败: %w", err)
+	cards := findVisibleNoteCards(page)
+	if targetIndex > 0 && targetIndex <= len(cards) {
+		card := cards[targetIndex-1]
+		// 删除按钮通常 hover 卡片才出现
+		_ = card.Hover()
+		time.Sleep(300 * time.Millisecond)
+		for _, sel := range noteDeleteSelectors {
+			btn, err := card.Element(sel)
+			if err != nil || btn == nil {
+				continue
+			}
+			if err := btn.Click(proto.InputMouseButtonLeft, 1); err == nil {
+				return nil
+			}
+		}
+		logrus.Warnf("卡片内没点到删除按钮，改用全局按钮列表")
 	}
 
+	buttons := findDeleteButtons(page)
 	if targetIndex <= 0 || targetIndex > len(buttons) {
-		return fmt.Errorf("删除目标 index=%d 超出范围，总数=%d", targetIndex, len(buttons))
+		return fmt.Errorf("删除目标 index=%d 超出范围，卡片=%d 按钮=%d", targetIndex, len(cards), len(buttons))
 	}
-
 	if err := buttons[targetIndex-1].Click(proto.InputMouseButtonLeft, 1); err != nil {
 		return fmt.Errorf("点击删除按钮失败: %w", err)
 	}
-
 	return nil
+}
+
+// NoteManagerProbe 笔记管理页的结构快照，用来在拿不到列表时定位真实选择器
+type NoteManagerProbe struct {
+	URL           string   `json:"url"`
+	Cards         int      `json:"cards"`
+	DeleteButtons int      `json:"delete_buttons"`
+	CardClasses   []string `json:"card_classes"`
+	ButtonClasses []string `json:"button_classes"`
+	AllClasses    []string `json:"all_classes"`
+}
+
+func ProbeNoteManager(page *rod.Page) (*NoteManagerProbe, error) {
+	waitNoteListLoaded(page, 20*time.Second)
+
+	out := &NoteManagerProbe{URL: page.MustInfo().URL}
+	out.Cards = len(findVisibleNoteCards(page))
+	out.DeleteButtons = len(findDeleteButtons(page))
+
+	const grab = `() => {
+		const cls = (el) => (el.className || '').toString().trim();
+		const cards = Array.from(document.querySelectorAll('[class*="note-item"],[class*="note-card"],[data-note-id]')).slice(0, 8).map(cls);
+		const btns = Array.from(document.querySelectorAll('[class*="data-del"],[class*="delete"]')).slice(0, 8).map(cls);
+		const all = Array.from(document.querySelectorAll('div[class],span[class]')).slice(0, 60).map(cls).filter(Boolean);
+		return { cards, btns, all };
+	}`
+	raw, err := page.Eval(grab)
+	if err == nil && raw != nil {
+		collect := func(key string, dst *[]string) {
+			v := raw.Value.Get(key)
+			if !v.Exists() || !v.IsArray() {
+				return
+			}
+			for _, item := range v.Arr() {
+				if item.Exists() && item.Str() != "" {
+					*dst = append(*dst, item.Str())
+				}
+			}
+		}
+		collect("cards", &out.CardClasses)
+		collect("btns", &out.ButtonClasses)
+		collect("all", &out.AllClasses)
+	}
+	return out, nil
 }
 
 func confirmNoteDelete(page *rod.Page) error {

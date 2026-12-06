@@ -752,3 +752,18 @@ func (s *XiaohongshuService) GetMyProfile(ctx context.Context, tab string) (*Use
 
 	return response, nil
 }
+
+// ProbeNoteManager 返回笔记管理页的结构快照，用来在拿不到列表时定位真实选择器
+func (s *XiaohongshuService) ProbeNoteManager(ctx context.Context) (*xiaohongshu.NoteManagerProbe, error) {
+	b := newBrowser()
+	defer b.Close()
+
+	page := b.NewPage()
+	defer page.Close()
+
+	if _, err := xiaohongshu.NewNoteManagerAction(page); err != nil {
+		return nil, err
+	}
+
+	return xiaohongshu.ProbeNoteManager(page.Context(ctx))
+}
