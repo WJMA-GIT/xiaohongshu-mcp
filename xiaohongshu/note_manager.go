@@ -443,13 +443,13 @@ func ProbeNoteManager(page *rod.Page) (*NoteManagerProbe, error) {
 	raw, err := page.Eval(grab)
 	if err == nil && raw != nil {
 		collect := func(key string, dst *[]string) {
-			v := raw.Value.Get(key)
-			if !v.Exists() || !v.IsArray() {
+			arr, ok := raw.Value.Get(key).Val().([]interface{})
+			if !ok {
 				return
 			}
-			for _, item := range v.Arr() {
-				if item.Exists() && item.Str() != "" {
-					*dst = append(*dst, item.Str())
+			for _, item := range arr {
+				if s, ok := item.(string); ok && s != "" {
+					*dst = append(*dst, s)
 				}
 			}
 		}
