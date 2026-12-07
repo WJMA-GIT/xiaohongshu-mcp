@@ -388,32 +388,71 @@ func pickTargetNote(notes []NoteSummary, opts DeleteNoteOptions) (int, NoteSumma
 }
 
 func clickDeleteButton(page *rod.Page, targetIndex int) error {
-	cards := findVisibleNoteCards(page)
-	if targetIndex > 0 && targetIndex <= len(cards) {
-		card := cards[targetIndex-1]
-		// 删除按钮通常 hover 卡片才出现
-		_ = card.Hover()
-		time.Sleep(300 * time.Millisecond)
-		for _, sel := range noteDeleteSelectors {
-			btn, err := card.Element(sel)
-			if err != nil || btn == nil {
-				continue
-			}
-			if err := btn.Click(proto.InputMouseButtonLeft, 1); err == nil {
-				return nil
-			}
-		}
-		logrus.Warnf("卡片内没点到删除按钮，改用全局按钮列表")
+	cards, err := page.Elements("div.note-card")
+	if err != nil || len(cards) == 0 {
+		return fmt.Errorf("笔记卡片列表为空")
+	}
+	if targetIndex <= 0 || targetIndex > len(cards) {
+		return fmt.Errorf("删除目标 index=%d 超出范围，卡片=%d", targetIndex, len(cards))
 	}
 
-	buttons := findDeleteButtons(page)
-	if targetIndex <= 0 || targetIndex > len(buttons) {
-		return fmt.Errorf("删除目标 index=%d 超出范围，卡片=%d 按钮=%d", targetIndex, len(cards), len(buttons))
+	card := cards[targetIndex-1]
+	// 操作区 hover 才显示
+	_ = card.Hover()
+	time.Sleep(400 * time.Millisecond)
+
+	label, err := markDeleteButton(page, targetIndex-1)
+	if err != nil {
+		return err
 	}
-	if err := buttons[targetIndex-1].Click(proto.InputMouseButtonLeft, 1); err != nil {
+	logrus.Infof("第 %d 条笔记的删除入口：%s", targetIndex, label)
+
+	el, err := page.Element("[__rod_del__]")
+	if err != nil {
+		return fmt.Errorf("定位删除按钮失败: %w", err)
+	}
+	if err := el.Click(proto.InputMouseButtonLeft, 1); err != nil {
 		return fmt.Errorf("点击删除按钮失败: %w", err)
 	}
+	_, _ = page.Eval(`() => document.querySelectorAll('[__rod_del__]').forEach(e => e.removeAttribute('__rod_del__'))`)
 	return nil
+}
+
+// markDeleteButton 在第 idx 个卡片的操作区里找到删除入口并打标记
+// 真实结构：div.note-card > .note-card__actions > 若干无固定 class 的按钮
+func markDeleteButton(page *rod.Page, idx int) (string, error) {
+	const js = `(idx) => {
+		document.querySelectorAll('[__rod_del__]').forEach((e) => e.removeAttribute('__rod_del__'));
+		const cards = document.querySelectorAll('div.note-card');
+		const card = cards[idx];
+		if (!card) return 'no-card';
+		const actions = card.querySelector('.note-card__actions') || card;
+		const cands = Array.from(actions.querySelectorAll('*')).filter(
+			(e) => (e.innerText || '').trim().length > 0 && (e.innerText || '').trim().length < 8
+		);
+		let del = cands.find((e) => (e.innerText || '').includes('删除'));
+		if (!del) {
+			const titled = Array.from(actions.querySelectorAll('[title],[aria-label],[alt]')).find((e) =>
+				/删除|delete/i.test(
+					(e.getAttribute('title') || '') + (e.getAttribute('aria-label') || '') + (e.getAttribute('alt') || '')
+				)
+			);
+			if (titled) del = titled;
+		}
+		if (!del && cands.length) del = cands[cands.length - 1];
+		if (!del) return 'no-btn';
+		del.setAttribute('__rod_del__', '1');
+		return ((del.innerText || '').trim() || del.className || 'marked').toString();
+	}`
+	raw, err := page.Eval(js, idx)
+	if err != nil {
+		return "", fmt.Errorf("标记删除按钮失败: %w", err)
+	}
+	label := raw.Value.Str()
+	if label == "no-card" || label == "no-btn" || label == "" {
+		return "", fmt.Errorf("卡片里找不到删除入口（%s）", label)
+	}
+	return label, nil
 }
 
 // NoteManagerProbe 笔记管理页的结构快照，用来在拿不到列表时定位真实选择器
@@ -424,6 +463,8 @@ type NoteManagerProbe struct {
 	CardClasses   []string `json:"card_classes"`
 	ButtonClasses []string `json:"button_classes"`
 	AllClasses    []string `json:"all_classes"`
+	CardHTML      string   `json:"card_html,omitempty"`
+	ActionsHTML   string   `json:"actions_html,omitempty"`
 }
 
 func ProbeNoteManager(page *rod.Page) (*NoteManagerProbe, error) {
@@ -435,10 +476,18 @@ func ProbeNoteManager(page *rod.Page) (*NoteManagerProbe, error) {
 
 	const grab = `() => {
 		const cls = (el) => (el.className || '').toString().trim();
-		const cards = Array.from(document.querySelectorAll('[class*="note-item"],[class*="note-card"],[data-note-id]')).slice(0, 8).map(cls);
-		const btns = Array.from(document.querySelectorAll('[class*="data-del"],[class*="delete"]')).slice(0, 8).map(cls);
+		const cards = Array.from(document.querySelectorAll('div.note-card')).slice(0, 8).map(cls);
+		const btns = Array.from(document.querySelectorAll('.note-card__actions *')).slice(0, 12).map(cls);
 		const all = Array.from(document.querySelectorAll('div[class],span[class]')).slice(0, 60).map(cls).filter(Boolean);
-		return { cards, btns, all };
+		const card = document.querySelector('div.note-card');
+		const actions = document.querySelector('.note-card__actions');
+		return {
+			cards: cards,
+			btns: btns,
+			all: all,
+			card_html: card ? card.outerHTML.slice(0, 3000) : '',
+			actions_html: actions ? actions.outerHTML.slice(0, 2000) : '',
+		};
 	}`
 	raw, err := page.Eval(grab)
 	if err == nil && raw != nil {
@@ -448,14 +497,16 @@ func ProbeNoteManager(page *rod.Page) (*NoteManagerProbe, error) {
 				return
 			}
 			for _, item := range arr {
-				if s, ok := item.(string); ok && s != "" {
-					*dst = append(*dst, s)
+				if str, ok := item.(string); ok && str != "" {
+					*dst = append(*dst, str)
 				}
 			}
 		}
 		collect("cards", &out.CardClasses)
 		collect("btns", &out.ButtonClasses)
 		collect("all", &out.AllClasses)
+		out.CardHTML = raw.Value.Get("card_html").Str()
+		out.ActionsHTML = raw.Value.Get("actions_html").Str()
 	}
 	return out, nil
 }
