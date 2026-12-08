@@ -9,12 +9,20 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+func setTempDir(t *testing.T, dir string) {
+	t.Helper()
+	// Unix 读 TMPDIR；Windows 的 os.TempDir 读 TMP/TEMP。
+	for _, key := range []string{"TMPDIR", "TMP", "TEMP"} {
+		t.Setenv(key, dir)
+	}
+}
+
 // TestGetCookiesFilePath 校验路径优先级：COOKIES_PATH > 当前目录 > /tmp（旧路径兜底）。
 // 用 TMPDIR 重定向 os.TempDir()、t.Chdir 重定向当前目录，做到 hermetic、不碰真实 /tmp。
 func TestGetCookiesFilePath(t *testing.T) {
 	t.Run("显式指定的COOKIES_PATH永远最优先", func(t *testing.T) {
 		dir := t.TempDir()
-		t.Setenv("TMPDIR", dir)
+		setTempDir(t, dir)
 		t.Setenv("COOKIES_PATH", "/custom/cookies.json")
 
 		// 即使 /tmp 下躺着旧文件，也不能盖掉显式配置
@@ -25,7 +33,7 @@ func TestGetCookiesFilePath(t *testing.T) {
 
 	t.Run("未设COOKIES_PATH时本地目录优先于tmp", func(t *testing.T) {
 		tmp := t.TempDir()
-		t.Setenv("TMPDIR", tmp)
+		setTempDir(t, tmp)
 		t.Setenv("COOKIES_PATH", "")
 
 		assert.NoError(t, os.WriteFile(filepath.Join(tmp, "cookies.json"), []byte("[]"), 0644))
@@ -38,7 +46,7 @@ func TestGetCookiesFilePath(t *testing.T) {
 
 	t.Run("本地没有时兜底到tmp旧路径", func(t *testing.T) {
 		tmp := t.TempDir()
-		t.Setenv("TMPDIR", tmp)
+		setTempDir(t, tmp)
 		t.Setenv("COOKIES_PATH", "")
 		t.Chdir(t.TempDir()) // 本地目录是空的
 
@@ -50,7 +58,7 @@ func TestGetCookiesFilePath(t *testing.T) {
 
 	t.Run("都不存在时回退当前目录", func(t *testing.T) {
 		dir := t.TempDir()
-		t.Setenv("TMPDIR", dir)
+		setTempDir(t, dir)
 		t.Setenv("COOKIES_PATH", "")
 		t.Chdir(t.TempDir())
 
