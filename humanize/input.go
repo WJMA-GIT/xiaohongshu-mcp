@@ -110,7 +110,22 @@ func ensureClickable(elem *rod.Element, pt proto.Point) error {
 	return nil
 }
 
+// Click 点击元素。WaitInteractable 会一直重试到页面上下文超时；页面通常带
+// 60s 超时，所以被浮层挡住的按钮会静默耗满一分钟。需要快速失败时用
+// ClickWithTimeout。
 func Click(elem *rod.Element) error {
+	return click(elem)
+}
+
+// ClickWithTimeout 与 Click 相同，但把等待可交互的时间限制在 timeout 内，
+// 超时返回 context deadline exceeded，调用方可以转换成明确的业务错误。
+func ClickWithTimeout(elem *rod.Element, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(elem.Page().GetContext(), timeout)
+	defer cancel()
+	return click(elem.Context(ctx))
+}
+
+func click(elem *rod.Element) error {
 	pt, err := elem.WaitInteractable()
 	if err != nil {
 		return err

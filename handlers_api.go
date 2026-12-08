@@ -1,10 +1,12 @@
 package main
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 
 	"github.com/xpzouying/xiaohongshu-mcp/cookies"
+	xherrs "github.com/xpzouying/xiaohongshu-mcp/errors"
 	"github.com/xpzouying/xiaohongshu-mcp/xiaohongshu"
 
 	"github.com/gin-gonic/gin"
@@ -28,6 +30,21 @@ func respondError(c *gin.Context, statusCode int, code, message string, details 
 	}
 
 	c.JSON(statusCode, response)
+}
+
+// respondServiceError 把需要用户处理的账号/页面状态从统一 500 中分离出来。
+// 调用方据此停任务或引导扫码/重导 Cookie，避免继续把剩余关键词逐个撞失败。
+func respondServiceError(c *gin.Context, fallbackCode, fallbackMessage string, err error) {
+	switch {
+	case errors.Is(err, xherrs.ErrVerificationRequired):
+		respondError(c, http.StatusConflict, "VERIFICATION_REQUIRED", "当前会话需要完成安全验证", err.Error())
+	case errors.Is(err, xherrs.ErrLoginRequired):
+		respondError(c, http.StatusUnauthorized, "LOGIN_REQUIRED", "登录已失效，请重新登录", err.Error())
+	case errors.Is(err, xiaohongshu.ErrSubmitButtonOccluded):
+		respondError(c, http.StatusConflict, "SUBMIT_BUTTON_OCCLUDED", "提交按钮被遮挡或页面未进入可交互状态", err.Error())
+	default:
+		respondError(c, http.StatusInternalServerError, fallbackCode, fallbackMessage, err.Error())
+	}
 }
 
 // respondSuccess 返回成功响应
@@ -162,8 +179,7 @@ func (s *AppServer) searchFeedsHandler(c *gin.Context) {
 
 	result, err := s.xiaohongshuService.SearchFeeds(c.Request.Context(), keyword, filters)
 	if err != nil {
-		respondError(c, http.StatusInternalServerError, "SEARCH_FEEDS_FAILED",
-			"搜索Feeds失败", err.Error())
+		respondServiceError(c, "SEARCH_FEEDS_FAILED", "搜索Feeds失败", err)
 		return
 	}
 
@@ -234,8 +250,7 @@ func (s *AppServer) postCommentHandler(c *gin.Context) {
 	// 发表评论
 	result, err := s.xiaohongshuService.PostCommentToFeed(c.Request.Context(), req.FeedID, req.XsecToken, req.Content)
 	if err != nil {
-		respondError(c, http.StatusInternalServerError, "POST_COMMENT_FAILED",
-			"发表评论失败", err.Error())
+		respondServiceError(c, "POST_COMMENT_FAILED", "发表评论失败", err)
 		return
 	}
 
@@ -253,8 +268,7 @@ func (s *AppServer) replyCommentHandler(c *gin.Context) {
 
 	result, err := s.xiaohongshuService.ReplyCommentToFeed(c.Request.Context(), req.FeedID, req.XsecToken, req.CommentID, req.UserID, req.Content)
 	if err != nil {
-		respondError(c, http.StatusInternalServerError, "REPLY_COMMENT_FAILED",
-			"回复评论失败", err.Error())
+		respondServiceError(c, "REPLY_COMMENT_FAILED", "回复评论失败", err)
 		return
 	}
 

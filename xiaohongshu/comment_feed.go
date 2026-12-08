@@ -2,12 +2,23 @@ package xiaohongshu
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/go-rod/rod"
 	"github.com/sirupsen/logrus"
 	"github.com/xpzouying/xiaohongshu-mcp/humanize"
+)
+
+// ErrSubmitButtonOccluded 提交按钮存在但被浮层遮挡，或滚动后仍不在视口内。
+var ErrSubmitButtonOccluded = errors.New("提交按钮被遮挡或页面未进入可交互状态")
+
+const (
+	// 先给浮层/滚动一点稳定时间；正常页面通常几十毫秒内就绪。
+	commentSubmitReadyTimeout = 5 * time.Second
+	// 真正点击仍保留人类化移动耗时，但绝不再吃满页面的 60s 总超时。
+	commentSubmitClickTimeout = 10 * time.Second
 )
 
 // CommentFeedAction 表示 Feed 评论动作
@@ -18,6 +29,55 @@ type CommentFeedAction struct {
 // NewCommentFeedAction 创建 Feed 评论动作
 func NewCommentFeedAction(page *rod.Page) *CommentFeedAction {
 	return &CommentFeedAction{page: page}
+}
+
+// clickCommentSubmit 把提交按钮滚进视口、确认落点没有被浮层挡住，再用短超时点击。
+//
+// 原来直接 humanize.Click：按钮在视口下沿之外时 WaitInteractable 会一直重试，
+// 直到页面的 60s 总超时，调用方只能看到 context deadline exceeded。这里先
+// scrollIntoView，失败时返回可识别的 ErrSubmitButtonOccluded，正常路径最多
+// 等 5s 就绪 + 10s 点击。
+func clickCommentSubmit(button *rod.Element) error {
+	if _, err := button.Eval(`function() {
+		this.scrollIntoView({block: 'center', inline: 'center'});
+	}`); err != nil {
+		return fmt.Errorf("滚动到提交按钮失败: %w", err)
+	}
+	time.Sleep(100 * time.Millisecond)
+
+	deadline := time.Now().Add(commentSubmitReadyTimeout)
+	state := "unknown"
+	for time.Now().Before(deadline) {
+		res, err := button.Eval(`function() {
+			const r = this.getBoundingClientRect();
+			if (r.width <= 0 || r.height <= 0) return 'hidden';
+			if (r.top < 0 || r.bottom > window.innerHeight) return 'offscreen';
+			const x = r.left + r.width / 2;
+			const y = r.top + r.height / 2;
+			const hit = document.elementFromPoint(x, y);
+			if (!hit) return 'no-hit';
+			return (hit === this || this.contains(hit)) ? 'ok' : 'occluded:' + (hit.className || hit.tagName);
+		}`)
+		if err == nil {
+			state = res.Value.Str()
+			if state == "ok" {
+				break
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if state != "ok" {
+		logrus.Warnf("提交按钮不可点击: %s", state)
+		return fmt.Errorf("%w（%s）", ErrSubmitButtonOccluded, state)
+	}
+
+	if err := humanize.ClickWithTimeout(button, commentSubmitClickTimeout); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("%w: 点击超时: %v", ErrSubmitButtonOccluded, err)
+		}
+		return fmt.Errorf("无法点击提交按钮: %w", err)
+	}
+	return nil
 }
 
 // PostComment 发表评论到 Feed
@@ -69,9 +129,9 @@ func (f *CommentFeedAction) PostComment(ctx context.Context, feedID, xsecToken, 
 		return fmt.Errorf("未找到提交按钮: %w", err)
 	}
 
-	if err := humanize.Click(submitButton); err != nil {
+	if err := clickCommentSubmit(submitButton); err != nil {
 		logrus.Warnf("Failed to click submit button: %v", err)
-		return fmt.Errorf("无法点击提交按钮: %w", err)
+		return err
 	}
 
 	humanize.Delay(ctx, humanize.AfterClick)
@@ -174,7 +234,7 @@ func (f *CommentFeedAction) ReplyToComment(ctx context.Context, feedID, xsecToke
 		return fmt.Errorf("无法找到提交按钮: %w", err)
 	}
 
-	if err := humanize.Click(submitBtn); err != nil {
+	if err := clickCommentSubmit(submitBtn); err != nil {
 		return fmt.Errorf("点击提交按钮失败: %w", err)
 	}
 
